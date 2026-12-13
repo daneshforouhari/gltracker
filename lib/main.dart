@@ -1,5 +1,10 @@
 /*
- * Nov 18, 2026
+ * Dec 7, 2026
+ * Many fixes: using spatial wrapping(Serving size, Calories), serving size output, ...
+ * Does not handle:
+ * - multi-column labels
+ * - sanity checking
+ * - multi(language) labels
  * Enchnaced some of the regexes (whihc fixed errors using RipVan Wafels)
  * There are stil issues with OCR misspellings, missing characters,...
  * This version of the code is the first (cleaned up) version that works on iOS
@@ -47,7 +52,6 @@
 
 import 'dart:core';
 import 'dart:math' as math;
-import 'dart:math';
 import 'dart:ui';
 import 'dart:isolate';
 import 'package:flutter/material.dart';
@@ -61,6 +65,155 @@ import 'package:syncfusion_flutter_gauges/gauges.dart';
 
 import 'dart:io';
 import 'package:path_provider/path_provider.dart';
+
+
+class _SpatialBand {
+  double start;
+  double end;
+  final List<TextLine> lines = [];
+
+  _SpatialBand(this.start, this.end, TextLine firstLine) {
+    lines.add(firstLine);
+  }
+
+  void add(TextLine line, double lineStart, double lineEnd) {
+    lines.add(line);
+    start = math.min(start, lineStart);
+    end = math.max(end, lineEnd);
+  }
+}
+
+double _compute1DIoU(double s1, double e1, double s2, double e2) {
+  final overlap = math.max(0.0, math.min(e1, e2) - math.max(s1, s2));
+  if (overlap <= 0) return 0.0;
+  final union = math.max(e1, e2) - math.min(s1, s2);
+  return union > 0 ? overlap / union : 0.0;
+}
+
+List<List<TextLine>> groupLinesIntoRowsWithIoU(
+  RecognizedText recognizedText, {
+  double iouThreshold = 0.4,
+}) {
+  final allLines = <TextLine>[];
+  for (final block in recognizedText.blocks) {
+    allLines.addAll(block.lines);
+  }
+  if (allLines.isEmpty) return [];
+
+  // 1. Determine median text angle across all detected lines
+  final angles = allLines.map((l) => l.angle ?? 0.0).toList()..sort();
+  final double medianAngle = angles[angles.length ~/ 2];
+
+  // 2. Fallback check if ML Kit leaves angle at 0/null despite vertical bounding boxes
+  int verticalBoxes = 0;
+  for (final line in allLines) {
+    if (line.boundingBox.height > line.boundingBox.width * 1.5) {
+      verticalBoxes++;
+    }
+  }
+  final bool isVerticallyOriented =
+      (medianAngle.abs() > 45 && medianAngle.abs() < 135) ||
+      (medianAngle == 0.0 && verticalBoxes > allLines.length / 2);
+
+  // Case A: Rotated ~ +90° clockwise (e.g., Cadbury frame: angle ~ +90°)
+  // Visual top-to-bottom runs RIGHT-TO-LEFT; visual left-to-right runs TOP-TO-BOTTOM
+  if (isVerticallyOriented && medianAngle >= 0) {
+    final sorted = List<TextLine>.from(allLines)
+      ..sort((a, b) => b.boundingBox.right.compareTo(a.boundingBox.right));
+
+    final List<_SpatialBand> rows = [];
+    for (final line in sorted) {
+      final box = line.boundingBox;
+      _SpatialBand? bestRow;
+      double bestIoU = 0.0;
+
+      for (final row in rows) {
+        final iou = _compute1DIoU(row.start, row.end, box.left, box.right);
+        if (iou >= iouThreshold && iou > bestIoU) {
+          bestIoU = iou;
+          bestRow = row;
+        }
+      }
+
+      if (bestRow != null) {
+        bestRow.add(line, box.left, box.right);
+      } else {
+        rows.add(_SpatialBand(box.left, box.right, line));
+      }
+    }
+
+    rows.sort((a, b) => b.end.compareTo(a.end));
+    return rows.map((row) {
+      return List<TextLine>.from(row.lines)
+        ..sort((a, b) => a.boundingBox.top.compareTo(b.boundingBox.top));
+    }).toList();
+  }
+
+  // Case B: Rotated ~ -90° counterclockwise (angle ~ -90°)
+  // Visual top-to-bottom runs LEFT-TO-RIGHT; visual left-to-right runs BOTTOM-TO-TOP
+  if (isVerticallyOriented && medianAngle < 0) {
+    final sorted = List<TextLine>.from(allLines)
+      ..sort((a, b) => a.boundingBox.left.compareTo(b.boundingBox.left));
+
+    final List<_SpatialBand> rows = [];
+    for (final line in sorted) {
+      final box = line.boundingBox;
+      _SpatialBand? bestRow;
+      double bestIoU = 0.0;
+
+      for (final row in rows) {
+        final iou = _compute1DIoU(row.start, row.end, box.left, box.right);
+        if (iou >= iouThreshold && iou > bestIoU) {
+          bestIoU = iou;
+          bestRow = row;
+        }
+      }
+
+      if (bestRow != null) {
+        bestRow.add(line, box.left, box.right);
+      } else {
+        rows.add(_SpatialBand(box.left, box.right, line));
+      }
+    }
+
+    rows.sort((a, b) => a.start.compareTo(b.start));
+    return rows.map((row) {
+      return List<TextLine>.from(row.lines)
+        ..sort((a, b) => b.boundingBox.bottom.compareTo(a.boundingBox.bottom));
+    }).toList();
+  }
+
+  // Case C: Standard upright orientation (~0° — existing iOS/upright path untouched)
+  final sortedLines = List<TextLine>.from(allLines)
+    ..sort((a, b) => a.boundingBox.top.compareTo(b.boundingBox.top));
+
+  final List<_SpatialBand> rows = [];
+  for (final line in sortedLines) {
+    final box = line.boundingBox;
+    _SpatialBand? bestRow;
+    double bestIoU = 0.0;
+
+    for (final row in rows) {
+      final iou = _compute1DIoU(row.start, row.end, box.top, box.bottom);
+      if (iou >= iouThreshold && iou > bestIoU) {
+        bestIoU = iou;
+        bestRow = row;
+      }
+    }
+
+    if (bestRow != null) {
+      bestRow.add(line, box.top, box.bottom);
+    } else {
+      rows.add(_SpatialBand(box.top, box.bottom, line));
+    }
+  }
+
+  rows.sort((a, b) => a.start.compareTo(b.start));
+  return rows.map((row) {
+    return List<TextLine>.from(row.lines)
+      ..sort((a, b) => a.boundingBox.left.compareTo(b.boundingBox.left));
+  }).toList();
+}
 
 late List<CameraDescription> _cameras;
 
@@ -362,16 +515,17 @@ num getAmount(String first_word, [bool trailing_g = true ] ) {
    * some text like this:  Total Carb. less than 1g.
    * Check for misspellings for 'less', and if found, return 1.
    */
-  final RegExp _LessRegex = RegExp(r'\b[l1i]e[s5\$]{1,2}(?!\w)');
+  final LessRegex = RegExp(r'\b[l1i]e[s5\$]{1,2}(?!\w)');
   //print("XXXXXfirst_word=X${first_word}X");
-  if (_LessRegex.hasMatch(first_word)) {
+  if (LessRegex.hasMatch(first_word)) {
     return 1;
   }
 
   String num_str;
   num amount = -1;
 
-  Match? token_match = RegExp(r'^\d+(?:\.\d+)?\D+').firstMatch(first_word);
+  final weightRegex = RegExp(r'\s*(\d+(?:\.\d+)?)\s*(?:g|ml|m1|nl|n1)?\s*',);
+  final token_match = weightRegex.firstMatch(first_word);
 
   //look for a nummeric value followed by one or more non-digit chars, e.g. '0.5gx.' due to OCR
   if (token_match != null) {
@@ -383,8 +537,8 @@ num getAmount(String first_word, [bool trailing_g = true ] ) {
     Match? invalid_token = RegExp(r'^\d+(?:\.\d+)?').firstMatch(first_word);
     if (invalid_token != null) { //invalid token is a number
       num_str = invalid_token.group(0)!;
-        //If the number has more than one digit and the last digit is a '9','0','6', or '8',
-        //chances are the last digit was actually a 'g' which got misspelled by OCR.
+      //if the number has more than one digit and the last digit is a '9','0','6', or '8',
+      //chances are the last digit was actually a 'g' which got misspelled by OCR.
       if ( num_str.length > 1 && trailing_g == true && '90684'.contains(num_str[num_str.length - 1]) ) {
         amount = num.parse(num_str.substring(0, num_str.length-1));
       } else {
@@ -394,46 +548,6 @@ num getAmount(String first_word, [bool trailing_g = true ] ) {
   }
   return amount;
 }
-
-/***WAS
-num getAmount(String first_word, [bool trailing_g = true ] ) {
-  /* if the amount of nutrient is less than 1, the label could have
-   * some text like this:  Total Carb. less than 1g.
-   * Check for misspellings for 'less', and if found, return 1.
-   */
-  final RegExp _LessRegex = RegExp(r'\b[l1i]e[s5\$]{1,2}(?!\w)');
-  //print("XXXXXfirst_word=X${first_word}X");
-  if (_LessRegex.hasMatch(first_word)) {
-    return 1;
-  }
-
-  String num_str;
-  num amount = -1;
-
-  Match? token_match = RegExp(r'^\d+(?:\.\d+)?\D+').firstMatch(first_word);
-
-  //look for a nummeric value followed by one or more non-digit chars, e.g. '0.5gx.' due to OCR
-  if (token_match != null) {
-    //extract the number from the beginning of the token
-    Match? num_match = RegExp(r'^\d+(?:\.\d+)?').firstMatch(token_match.group(0)?? " ");
-    num_str = num_match?.group(0) ?? " ";
-    amount = num.parse(num_str);
-  } else { //invalid token due to OCR
-    Match? invalid_token = RegExp(r'^\d+(?:\.\d+)?').firstMatch(first_word);
-    if (invalid_token != null) { //invalid token is a number
-      num_str = invalid_token.group(0)!;
-        //If the number has more than one digit and the last digit is a '9','0','6', or '8',
-        //chances are the last digit was actually a 'g' which got misspelled by OCR.
-      if ( num_str.length > 1 && trailing_g == true && '90684'.contains(num_str[num_str.length - 1]) ) {
-        amount = num.parse(num_str.substring(0, num_str.length-1));
-      } else {
-        amount = num.parse(num_str);
-      }
-    }
-  }
-  return amount;
-}
-WAS***/
 
 class NutritionScanner {
   /// Entry point to pass bytes directly to the cross-platform background processing pipeline
@@ -464,7 +578,6 @@ class NutritionScanner {
     await textRecognizer.close();
 
     String glText = ""; Color glTextColor = Colors.white; double glVal = 0.0;
-    final debug_ocr = true;
 
     if (recognizedText.text.isEmpty) {
       //DO WE NEED THIS? setState(() {
@@ -476,8 +589,7 @@ class NutritionScanner {
        return (glText, glTextColor, glVal);
     };
 
-//if (debug_ocr == true) {
-
+/***WAS
 List<List<TextLine>> groupLinesIntoRowsWithIoU(
   RecognizedText visionText, {
   double overlapThreshold = 0.45, // Requires at least 45% vertical overlap
@@ -536,6 +648,7 @@ List<List<TextLine>> groupLinesIntoRowsWithIoU(
   }).toList();
 
 }
+WAS***/
     
     final StringBuffer combinedText = StringBuffer();
 final stopwatch = Stopwatch()..start();
@@ -546,28 +659,25 @@ print('####STOPWATCH: Elapsed (ms): ${stopwatch.elapsedMilliseconds} ms');
 print('####STOPWATCH: Elapsed (μs): ${stopwatch.elapsedMicroseconds} μs');
     for (int i = 0; i < llt.length; i++) {
       for (int j = 0; j < llt[i].length; j++) {
-        print('=====>Row $i, Col $j: ${llt[i][j].text}');
+        //print('=====>Row $i, Col $j: ${llt[i][j].text}');
+        //print('=====>Row $i, Col $j: ${llt[i][j].text} | box: ${llt[i][j].boundingBox}');
+        print('=====>Row $i, Col $j: ${llt[i][j].text} | angle: ${llt[i][j].angle}');
         combinedText.write('${llt[i][j].text} ');
       }
     };
-/***WAS
-    final StringBuffer combinedText = StringBuffer();
-    for (TextBlock block in recognizedText.blocks) {
-      for (TextLine line in block.lines) {
-        combinedText.write('${line.text} ');
-      }
-    }
-***/
+
+    String originalText = combinedText.toString();
+    print("XXXX${originalText}XXXX\n");
 
     String lowerText = combinedText.toString().replaceAll(RegExp(r'\s+'), ' ').trim().toLowerCase();
-    print("XXXX${lowerText}XXXX\n");
-//NEW
+    //print("XXXX${lowerText}XXXX\n");
         //correcting OCR mistakes
-        //final sizeRegex =  RegExp(r'\b[s5z2][i1l|!][zr2s5][e3c]\b');
         final sizeRegex =  RegExp(r'\b[s5z2][i1l|!]*[zr2s5][e3c]\b');
+
         final fatRegex = RegExp(r'\b[fep][a4o]t\b');
 
-        const String standardTotal = r'[t1ilrf][o0aqc][t1ilrf][aoeik][l1it]';
+        //const String standardTotal = r'[t1ilrf][o0aqc][t1ilrf][aoeik][l1it]';
+        const String standardTotal = r'[t1ilrf7jy+][o0aqc][t1ilrf][aoeik][l1it]';
    
         //matches the specific 4-letter compressed "ptal" variant safely
         const String compressedPtal = r'(?!pr[ou])p[t1ilrf][aoeik][l1it]';
@@ -579,21 +689,27 @@ print('####STOPWATCH: Elapsed (μs): ${stopwatch.elapsedMicroseconds} μs');
         );
 
         final servingRegex = RegExp(r'\b(seving|sserving|erving)');
-        final caloriesRegex = RegExp(r'\b[ceog\(]?a[l1i|][o0ce](?:ri|n|m)[e3c]s?\b');
+        final caloriesRegex = RegExp(r'\b[cgoque06(\[<\(]?a[l1i|][o0ce](?:ri|n|m)[e3c]s?\b');
    
-        final dietaryRegex = RegExp(r'\b[dcl0o][l1i|][e3c][t7f][a@o][r][yv]\b');
-        final fiberRegex = RegExp(r' [fep][i1l|t]?[bh6nvp][eco0][rni1]');
+        final dietaryRegex = RegExp(r'\b[doqbpua0cl][l1i|][e3c][t7f][a@o][r][yv]\b');
+        final fiberRegex = RegExp(r' [feptr][i1l|t]?[bh6nvp][eco0][rni1]');
         final dietaryFiberRegex = RegExp(dietaryRegex.pattern + fiberRegex.pattern);
 
-        final carbRegex = RegExp(r'[cl0dog][a0o4e][rni1][bh6n]');
+        final carbRegex = RegExp(r'[cgoque06\(\[<ld][a0o4e][rni1][bh6n]');
 
         final gramRegex1 = RegExp(r'(cg|dg|og|ug)\b');
         final gramRegex2 = RegExp(r'(lg|ig)\b');
         final gramRegex3 = RegExp(r'(&g|tg|&o)\b');
         final gramRegex4 = RegExp(r'(bg|sg)\b');
+
+        final mlRegex1 = RegExp(r'(m|rn|nn|n|w|111|11)[l1i]\b');
+
         lowerText = lowerText
                     .replaceFirst(sizeRegex, 'size')
-                    .replaceAll(RegExp(r'\(|\)|%|,|\[|\]|{|}'), ' ')
+                    //.replaceAll(RegExp(r'\(|\)|%|,|\[|\]|{|}|\|'), ' ')
+                    .replaceAll(RegExp(r'%|,|\|'), ' ')
+                    .replaceAll(RegExp(r'\[|{'), '(') //replace [ and { with (
+                    .replaceAll(RegExp(r'\]|}'), ')') //replace ] and } with )
                     .replaceAll(RegExp(r'\s{2,}'), ' ')
                     .replaceAll(servingRegex, 'serving')
                     .replaceAll(caloriesRegex, 'calories')
@@ -605,15 +721,17 @@ print('####STOPWATCH: Elapsed (μs): ${stopwatch.elapsedMicroseconds} μs');
                     .replaceAll(gramRegex2, '1g')
                     .replaceAll(gramRegex3, '8g')
                     .replaceAll(gramRegex4, '6g')
+                    .replaceAll(mlRegex1, 'ml')
                     .replaceAll(totalRegex, 'total')
                     .replaceAll(fatRegex, 'fat')
                     .replaceFirst(carbRegex, 'carb')
                     .replaceFirst(dietaryFiberRegex, 'dietaryfiber')
                     ;
 
-        print("\nZZZZ${lowerText.substring(4, lowerText.length-4)}ZZZZ");
 
-        RegExp delimiters = RegExp(r' ');
+        print("\nZZZZ${lowerText.substring(4, lowerText.length)}ZZZZ");
+
+        RegExp delimiters = RegExp(r'\s');
         RegExp pat =  RegExp(r'$^'); //no match
         RegExpMatch? match = null;
 
@@ -629,6 +747,7 @@ print('####STOPWATCH: Elapsed (μs): ${stopwatch.elapsedMicroseconds} μs');
         pat = RegExp(r'serv(.*) size');
         match = pat.firstMatch(lowerText);
    
+/***WAS
         if (match != null) {
           String rest = lowerText.substring(match.end);
           /*
@@ -651,24 +770,54 @@ print('####STOPWATCH: Elapsed (μs): ${stopwatch.elapsedMicroseconds} μs');
             //if serving size token is missing, serving_size gets set to a non-numeric string
             serving_size = "not found";
           } else {
-            //the serving sz could be in 'g' or 'mL'. We can't tell the if the  unit is missing due to OCR
+            //the serving sz could be in 'g' or 'ml'. We can't tell the if the  unit is missing due to OCR
             //serving_size = "${splitted[1]} ${splitted[2]} (${serving_size})";
             //splitted1 & 2 could be misspeled due to OCR
             serving_size = "${serving_size}";
           }
         }
-        serving_info = "Serving size ${serving_size}";
+WAS***/
+        if (match != null) {
+          /*
+            handling cases such as
+              'serving size 1/2 cup (40g) dry'
+              'serving size 2 tbsp (30ml/1 f oz)'
+          */
+          String rest = lowerText.substring(match.end);
+          // do lazy (not greedy) match to find the first match for '(number)'
+          final sizeMatch = RegExp(r'\(\d+.*?\)').stringMatch(rest);
+          if (sizeMatch != null) {
+            String sz = sizeMatch.substring(1,sizeMatch.length-1);
+            print("@@@@@@@@@@sz=X${sz}X");
+            final firstSlash = sz.indexOf('/');
+            if (firstSlash >= 1) {
+              sz = sz.substring(0, firstSlash);
+            }
+            print("@@@@@@@@@@sz=X${sz}X");
+            if ('90684'.contains(sz[sz.length-1])) {
+              serving_size = sz.replaceRange(sz.length-1, null, "g");
+            } else {
+              serving_size = sz;
+            }
+            print("@@@@@@@@@@serving_size=X${serving_size}X");
+          } else {
+            serving_size = "not found";
+          }
+        }
+
+        serving_info = 'Serving size ${serving_size}';
+
         //process calories
-        //patterns to match: calories, calones, calorles, oalories, 0alories, cal0ries, caloies
-        pat = RegExp(r'\b[co0]al.{2,4}es?\b');
+        pat = RegExp(r'\bcalories\b');
         match = pat.firstMatch(lowerText);
         if (match != null) {
           String rest = lowerText.substring(match.end);
           String first_word = rest.split(delimiters)[1];
           cals = getAmount(first_word, false); //no trailing g
-          //print("XXXXXrest=Y${rest}Y first_word=Z${first_word}Z");
+          if (cals >= 0) {
+            cals_info = 'Calories ${cals}'; //display cals if you can get the value
+          }
         }
-        cals_info = 'Calories ${cals}';
 
         //process carbs
         pat = RegExp(r'total carb(\.|[a-z]*)|carbohidratos totales');
@@ -692,7 +841,7 @@ print('####STOPWATCH: Elapsed (μs): ${stopwatch.elapsedMicroseconds} μs');
         fat_info = 'Fat ${fat}g';
 
         //process protein
-        pat = RegExp(r'[fp1r][rni1][o0aqu][t1ilfh][eco0][i1l|t][nmht]');
+        pat = RegExp(r'([prdfb91][rni1][o0aqu][t1ilfh][eco0][i1l|t][nmht])|rotein');
         match = pat.firstMatch(lowerText);
         if (match != null) {
           String rest = lowerText.substring(match.end);
@@ -703,10 +852,9 @@ print('####STOPWATCH: Elapsed (μs): ${stopwatch.elapsedMicroseconds} μs');
         }
         protein_info = 'Protein ${protein}g';
 
-       //process fiber
+        //process fiber
         pat = RegExp(r'dietaryfiber');
         match = pat.firstMatch(lowerText);
-        //if (match != null || ('fiber'.allMatches(lowerText)).length == 1) {
         if (match != null) {
           String rest = lowerText.substring(match.end);
 
@@ -715,173 +863,20 @@ print('####STOPWATCH: Elapsed (μs): ${stopwatch.elapsedMicroseconds} μs');
           fiber = getAmount(first_word);
         } else {
           int index = lowerText.indexOf('fiber');
-          if (index != -1 && ('fiber'.allMatches(lowerText)).length == 1 ) {
-            String rest = lowerText.substring(index+'fiber'.length);
+          if (index == -1) {
+            fiber = 0; //fiber is not listed if the amount is not significant (near 0)
+          } else {
+            //some labels don't include the word 'dietary'
+            if ('fiber'.allMatches(lowerText).length == 1 ) {
+              String rest = lowerText.substring(index+'fiber'.length);
 
-            String first_word = rest.split(delimiters)[1]; //should be a number followed by 'g'
-            //firstword must start with a number. The number could be trailed by 'g', or junk char(s) due to OCR
-            fiber = getAmount(first_word);
+              String first_word = rest.split(delimiters)[1]; //should be a number followed by 'g'
+              //firstword must start with a number. The number could be trailed by 'g', or junk char(s) due to OCR
+              fiber = getAmount(first_word);
+            }
           }
         }
         fiber_info = 'Fiber ${fiber}g';
-
-
-
-/***WAS
-    //correcting OCR mistakes
-    final sizeRegex =  RegExp(r'\b[s5z2][i1l|!][zr2s5][e3c]\b');
-    final fatRegex = RegExp(r'\b[fep][a4o]t\b');
-
-    const String standardTotal = r'[t1ilrf][o0aqc][t1ilrf][aoeik][l1it]';
-
-    //matches the specific 4-letter compressed "ptal" variant safely
-    const String compressedPtal = r'(?!pr[ou])p[t1ilrf][aoeik][l1it]';
-
-    //combine them with an OR (|) group
-    final totalRegex = RegExp(
-      r'\b(?!pr)(?:' + standardTotal + '|' + compressedPtal + r')\b',
-      caseSensitive: false,
-    );
-
-    final servingRegex = RegExp(r'\b(seving|sserving|erving)');
-    final caloriesRegex = RegExp(r'\b[ceog\(]?a[l1i|][o0ce](?:ri|n|m)[e3c]s?\b');
-
-    final dietaryRegex = RegExp(r'\b[dcl0o][l1i|][e3c][t7f][a@o][r][yv]\b');
-    final fiberRegex = RegExp(r' [fep][i1l|t]?[bh6nvp][eco0][rni1]');
-    final dietaryFiberRegex = RegExp(dietaryRegex.pattern + fiberRegex.pattern);
-
-    final carbRegex = RegExp(r'[cl0dog][a0o4e][rni1][bh6n]');
-
-    final gramRegex1 = RegExp(r'(cg|dg|og|ug)\b');
-    final gramRegex2 = RegExp(r'(lg|ig)\b');
-    final gramRegex3 = RegExp(r'(&g|tg|&o)\b');
-    final gramRegex4 = RegExp(r'(bg|sg)\b');
-
-    lowerText = lowerText
-                .replaceFirst(sizeRegex, 'size')
-                .replaceAll(RegExp(r'\(|\)|%|,|\[|\]|{|}'), ' ')
-                .replaceAll(RegExp(r'\s{2,}'), ' ')
-                .replaceAll(servingRegex, 'serving')
-                .replaceAll(caloriesRegex, 'calories')
-                .replaceAll('thsp', 'tbsp')
-                .replaceAll('omg', '0mg')
-                .replaceAll('oml', '0ml')
-                .replaceAll('gg', '9g')
-                .replaceAll(gramRegex1, '0g')
-                .replaceAll(gramRegex2, '1g')
-                .replaceAll(gramRegex3, '8g')
-                .replaceAll(gramRegex4, '6g')
-                .replaceAll(totalRegex, 'total')
-                .replaceAll(fatRegex, 'fat')
-                .replaceFirst(carbRegex, 'carb')
-                .replaceFirst(dietaryFiberRegex, 'dietaryfiber')
-                ;
-
-    print("ZZZZ${lowerText}ZZZZ");
-
-    RegExp delimiters = RegExp(r' ');
-    RegExp pat =  RegExp(r'$^'); //no match
-    RegExpMatch? match = null;
-
-
-    String serving_info = 'Serving size not found';
-    num cals = -1; String cals_info = '';
-    num fat = -1; String fat_info = '';
-    num carbs = -1; String carbs_info = '';
-    num fiber = -1; String fiber_info = '';
-    num protein = -1; String protein_info = '';
-
-    //process serving size
-    String serving_size = "not found";
-    //pat = RegExp(r'serv(.*) size|tamaño de la porción');
-    pat = RegExp(r'serv(.*) (size|s(.*)re)');
-    match = pat.firstMatch(lowerText);
-
-    if (match != null) {
-      String rest = lowerText.substring(match.end);
-      /*
-       split the rest of string
-       extract splitted[3]
-       if the last char of splitted[3] is '9|0|6|8', replace it with a 'g'
-       serving_info = splitted[1]+splitted[2]+splitted[3]
-      */
-      List<String> splitted = rest.split(delimiters);
-      //print("@@@@@@@@@@splitted[3]=X${splitted[3]}X");
-      if ('90684'.contains(splitted[3][splitted[3].length-1])) {
-        serving_size = splitted[3].replaceRange(splitted[3].length-1, null, "g");
-      } else {
-        serving_size = splitted[3];
-      }
-      if (RegExp(r'^\d+').firstMatch(serving_size) == null) {
-        //if serving size token is missing, serving_size gets set to a non-numeric string
-        serving_size = "not found";
-      } else {
-        //the serving sz could be in 'g' or 'mL'. We can't tell the if the  unit is missing due to OCR
-        //serving_size = "${splitted[1]} ${splitted[2]} (${serving_size})";
-        //splitted1 & 2 could be misspeled due to OCR
-        serving_size = "${serving_size}";
-      }
-    }
-    serving_info = "Serving size ${serving_size}";
-
-    //print("WWWWW${lowerText}WWWW");
-    //process calories
-    //patterns to match: calories, calones, calorles, oalories, 0alories, cal0ries, caloies
-    pat = RegExp(r'\b[co0]al.{2,4}es?\b');
-    match = pat.firstMatch(lowerText);
-    if (match != null) {
-      String rest = lowerText.substring(match.end);
-      String first_word = rest.split(delimiters)[1];
-      cals = getAmount(first_word, false); //no trailing g
-      //print("XXXXXrest=Y${rest}Y first_word=Z${first_word}Z");
-    }
-    cals_info = 'Calories ${cals}';
-
-    //process carbs
-    pat = RegExp(r'carb(\.|[a-z]*)|carbohidratos totales');
-    match = pat.firstMatch(lowerText);
-    if (match != null) {
-      String rest = lowerText.substring(match.end);
-      String first_word = rest.split(delimiters)[1];
-      carbs = getAmount(first_word);
-    }
-    carbs_info = 'Carbs ${carbs}g';
-
-    //process fat
-    pat = RegExp(r'total fat|grasa total');
-    match = pat.firstMatch(lowerText);
-    if (match != null) {
-      String rest = lowerText.substring(match.end);
-
-      String first_word = rest.split(delimiters)[1]; //should be a number followed by 'g'
-      fat = getAmount(first_word);
-    }
-    fat_info = 'Fat ${fat}g';
-
-    //process protein
-    pat = RegExp(r'[p1r][rni1][o0aqu][t1ilfh][eco0][i1l|t][nmht]');
-    match = pat.firstMatch(lowerText);
-    if (match != null) {
-      String rest = lowerText.substring(match.end);
-
-      String first_word = rest.split(delimiters)[1]; //should be a number followed by 'g'
-      //firstword must start with a number &  trailed by 'g', or junk char(s) due to OCR
-      protein = getAmount(first_word);
-    }
-    protein_info = 'Protein ${protein}g';
-
-    //process fiber
-    pat = RegExp(r'dietaryfiber');
-    match = pat.firstMatch(lowerText);
-    if (match != null) {
-      String rest = lowerText.substring(match.end);
-
-      String first_word = rest.split(delimiters)[1]; //should be a number followed by 'g'
-      //firstword must start with a number. The number could be trailed by 'g', or junk char(s) due to OCR
-      fiber = getAmount(first_word);
-    }
-    fiber_info = 'Fiber ${fiber}g';
-WAS***/
 
     if (protein < 0 || carbs < 0 || fat < 0 || fiber < 0) {
       List<String> invalidValues = [];
